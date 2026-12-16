@@ -57,16 +57,18 @@ class LlmMessage(TypedDict):
     content: str
 
 
-def _chat_completions_path(base_url: httpx.URL) -> str:
-    # httpx descarta el prefijo de `base_url` si la ruta arranca con `/`. Con proveedores
-    # externos (`.../v1beta/openai` en Gemini, `.../openai/v1` en Groq) preservamos ese prefijo
-    # y mantenemos `/v1/chat/completions` cuando `base_url` solo trae host (como Ollama).
+def _chat_completions_url(base_url: httpx.URL) -> httpx.URL:
+    # httpx concatena `base_url.path` con rutas relativas: un `/v1/chat/completions` fijo
+    # produciría `/v1beta/openai/v1/chat/completions` en Gemini o `/openai/v1/v1/...` en Groq.
+    # Armar la URL completa desde `base_url` preserva el prefijo sin duplicarlo.
     path = base_url.path.rstrip("/")
     if not path:
-        return "/v1/chat/completions"
-    if path.endswith("/chat/completions"):
-        return path
-    return f"{path}/chat/completions"
+        target = "/v1/chat/completions"
+    elif path.endswith("/chat/completions"):
+        target = path
+    else:
+        target = f"{path}/chat/completions"
+    return base_url.copy_with(path=target) if base_url.host else httpx.URL(target)
 
 
 def _extract_delta(chunk: object) -> str | None:
@@ -111,7 +113,7 @@ class LlmClient:
         self._slots = asyncio.Semaphore(max_concurrency) if max_concurrency else None
         self._reasoning_effort = reasoning_effort
         self._send_temperature = send_temperature
-        self._chat_path = _chat_completions_path(http.base_url)
+        self._chat_url = _chat_completions_url(http.base_url)
 
     @classmethod
     def from_settings(
@@ -267,7 +269,7 @@ class LlmClient:
 
     async def _open_stream(self, payload: dict[str, object]) -> httpx.Response:
         async def send() -> httpx.Response:
-            request = self._http.build_request("POST", self._chat_path, json=payload)
+            request = self._http.build_request("POST", self._chat_url, json=payload)
             response = await self._http.send(request, stream=True)
             if response.status_code == 429 or response.status_code >= 500:
                 await response.aclose()
@@ -312,7 +314,7 @@ class LlmClient:
 
     async def _chat(self, payload: dict) -> str:
         async def post() -> httpx.Response:
-            response = await self._http.post(self._chat_path, json=payload)
+            response = await self._http.post(self._chat_url, json=payload)
             if response.status_code == 429 or response.status_code >= 500:
                 raise _RetryableStatusError(f"HTTP {response.status_code}")
             return response
