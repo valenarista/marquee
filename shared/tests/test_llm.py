@@ -433,3 +433,119 @@ async def test_stream_shares_concurrency_slots_with_complete_and_releases_on_clo
     assert await stream_task == "uno"
     assert (await asyncio.wait_for(complete_task, timeout=1)).rating == 4
     assert stream.closed
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_url"),
+    [
+        ("http://ollama:11434", "http://ollama:11434/v1/chat/completions"),
+        ("http://ollama:11434/", "http://ollama:11434/v1/chat/completions"),
+        ("http://ollama:11434/v1", "http://ollama:11434/v1/chat/completions"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://api.groq.com/openai/v1",
+            "https://api.groq.com/openai/v1/chat/completions",
+        ),
+        (
+            "https://llm.example/custom/chat/completions",
+            "https://llm.example/custom/chat/completions",
+        ),
+    ],
+)
+async def test_base_url_preserves_provider_path_prefix(base_url: str, expected_url: str):
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if json.loads(request.content).get("stream"):
+            return httpx.Response(200, stream=FakeStream([sse_delta("ok"), b"data: [DONE]\n\n"]))
+        return chat_response('{"rating": 4, "confidence": 0.9}')
+
+    http = httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+    client = LlmClient(http, "gemini-3.1-flash-lite", cache=None)
+    try:
+        assert (await client.complete(Rating, **CALL)).rating == 4
+        assert [chunk async for chunk in client.stream(STREAM_MESSAGES)] == ["ok"]
+    finally:
+        await client.aclose()
+
+    assert seen_urls == [expected_url, expected_url]
+
+
+async def test_blank_optional_settings_do_not_send_empty_headers_or_reasoning():
+    settings = LlmSettings(
+        llm_base_url="http://ollama:11434",
+        llm_api_key="   ",
+        llm_reasoning_effort="",
+    )
+    assert settings.llm_api_key is None
+    assert settings.llm_reasoning_effort is None
+    client = LlmClient.from_settings(settings, db=None)
+    try:
+        assert "Authorization" not in client._http.headers
+    finally:
+        await client.aclose()
+
+
+async def test_reasoning_effort_and_omitted_temperature_are_applied_to_payloads():
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        if body.get("stream"):
+            return httpx.Response(200, stream=FakeStream([sse_delta("ok"), b"data: [DONE]\n\n"]))
+        return chat_response('{"rating": 5, "confidence": 0.95}')
+
+    settings = LlmSettings(
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        llm_model="gemini-3.5-flash-lite",
+        llm_api_key=" secret ",
+        llm_reasoning_effort=" MINIMAL ",
+        llm_send_temperature=False,
+    )
+    assert settings.llm_reasoning_effort == "minimal"
+    configured = LlmClient.from_settings(settings, db=None)
+    try:
+        assert configured._http.headers["Authorization"] == "Bearer secret"
+        assert configured._reasoning_effort == "minimal"
+        assert configured._send_temperature is False
+    finally:
+        await configured.aclose()
+
+    http = httpx.AsyncClient(
+        base_url=settings.llm_base_url,
+        transport=httpx.MockTransport(handler),
+    )
+    client = LlmClient(
+        http,
+        settings.llm_model,
+        cache=None,
+        reasoning_effort=settings.llm_reasoning_effort,
+        send_temperature=settings.llm_send_temperature,
+    )
+    try:
+        assert (await client.complete(Rating, **CALL)).rating == 5
+        assert [chunk async for chunk in client.stream(STREAM_MESSAGES, temperature=0.3)] == ["ok"]
+    finally:
+        await client.aclose()
+
+    assert "temperature" not in requests[0]
+    assert requests[0]["reasoning_effort"] == "minimal"
+    assert "temperature" not in requests[1]
+    assert requests[1]["reasoning_effort"] == "minimal"
+
+
+async def test_non_string_message_content_raises_llm_error():
+    client, _ = make_client(
+        [httpx.Response(200, json={"choices": [{"message": {"content": None}}]})]
+    )
+    with pytest.raises(LlmError, match="unexpected response shape"):
+        await client.complete(Rating, **CALL)

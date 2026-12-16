@@ -35,6 +35,7 @@ jobs:
               - '.github/workflows/ci.yml'
             images:
               - 'docker-compose.yml'
+              - 'docker-compose.external-llm.yml'
               - 'shared/**'
               - 'services/**'
               - 'frontend/**'
@@ -115,4 +116,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - run: docker compose config -q
+      - run: docker compose -f docker-compose.yml -f docker-compose.external-llm.yml config -q
+        env:
+          LLM_BASE_URL: https://generativelanguage.googleapis.com/v1beta/openai/
+          LLM_API_KEY: ci-placeholder
+          LLM_MODEL: gemini-3.1-flash-lite
       - run: docker compose build
