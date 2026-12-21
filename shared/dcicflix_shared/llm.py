@@ -19,7 +19,7 @@ from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import PyMongoError
 
-from dcicflix_shared.config import LlmSettings
+from dcicflix_shared.config import LlmSettings, ReasoningEffort
 from dcicflix_shared.contracts.llm import LlmCacheEntry
 from dcicflix_shared.retry import retry_with_backoff
 
@@ -57,6 +57,20 @@ class LlmMessage(TypedDict):
     content: str
 
 
+def _chat_completions_url(base_url: httpx.URL) -> httpx.URL:
+    # httpx concatena `base_url.path` con rutas relativas: un `/v1/chat/completions` fijo
+    # produciría `/v1beta/openai/v1/chat/completions` en Gemini o `/openai/v1/v1/...` en Groq.
+    # Armar la URL completa desde `base_url` preserva el prefijo sin duplicarlo.
+    path = base_url.path.rstrip("/")
+    if not path:
+        target = "/v1/chat/completions"
+    elif path.endswith("/chat/completions"):
+        target = path
+    else:
+        target = f"{path}/chat/completions"
+    return base_url.copy_with(path=target) if base_url.host else httpx.URL(target)
+
+
 def _extract_delta(chunk: object) -> str | None:
     if not isinstance(chunk, dict):
         raise TypeError("chunk must be an object")
@@ -86,6 +100,9 @@ class LlmClient:
         model: str,
         cache: AsyncCollection | None,
         max_concurrency: int | None = None,
+        *,
+        reasoning_effort: ReasoningEffort | None = None,
+        send_temperature: bool = True,
     ) -> None:
         self._http = http
         self._model = model
@@ -94,6 +111,9 @@ class LlmClient:
         # de las inferencias en curso. Lo usa el assistant, que atiende pedidos
         # concurrentes; el curator acota la concurrencia por su cuenta.
         self._slots = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+        self._reasoning_effort = reasoning_effort
+        self._send_temperature = send_temperature
+        self._chat_url = _chat_completions_url(http.base_url)
 
     @classmethod
     def from_settings(
@@ -104,12 +124,21 @@ class LlmClient:
     ) -> "LlmClient":
         headers = {}
         if settings.llm_api_key is not None:
-            headers["Authorization"] = f"Bearer {settings.llm_api_key.get_secret_value()}"
+            api_key = settings.llm_api_key.get_secret_value().strip()
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
         http = httpx.AsyncClient(
             base_url=settings.llm_base_url, headers=headers, timeout=settings.llm_timeout_s
         )
         cache = db[CACHE_COLLECTION] if db is not None else None
-        return cls(http, settings.llm_model, cache, max_concurrency)
+        return cls(
+            http,
+            settings.llm_model,
+            cache,
+            max_concurrency,
+            reasoning_effort=settings.llm_reasoning_effort,
+            send_temperature=settings.llm_send_temperature,
+        )
 
     @property
     def model(self) -> str:
@@ -178,12 +207,15 @@ class LlmClient:
 
         payload: dict[str, object] = {
             "model": self._model,
-            "temperature": 0,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
+        if self._send_temperature:
+            payload["temperature"] = 0
+        if self._reasoning_effort is not None:
+            payload["reasoning_effort"] = self._reasoning_effort
         if response_format is not None:
             payload["response_format"] = response_format
         for attempt in range(1, INVALID_RESPONSE_RETRIES + 2):
@@ -217,10 +249,13 @@ class LlmClient:
         de transporte o 429/5xx antes de recibir el primer token."""
         payload: dict[str, object] = {
             "model": self._model,
-            "temperature": temperature,
             "messages": list(messages),
             "stream": True,
         }
+        if self._send_temperature:
+            payload["temperature"] = temperature
+        if self._reasoning_effort is not None:
+            payload["reasoning_effort"] = self._reasoning_effort
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
@@ -234,7 +269,7 @@ class LlmClient:
 
     async def _open_stream(self, payload: dict[str, object]) -> httpx.Response:
         async def send() -> httpx.Response:
-            request = self._http.build_request("POST", "/v1/chat/completions", json=payload)
+            request = self._http.build_request("POST", self._chat_url, json=payload)
             response = await self._http.send(request, stream=True)
             if response.status_code == 429 or response.status_code >= 500:
                 await response.aclose()
@@ -279,7 +314,7 @@ class LlmClient:
 
     async def _chat(self, payload: dict) -> str:
         async def post() -> httpx.Response:
-            response = await self._http.post("/v1/chat/completions", json=payload)
+            response = await self._http.post(self._chat_url, json=payload)
             if response.status_code == 429 or response.status_code >= 500:
                 raise _RetryableStatusError(f"HTTP {response.status_code}")
             return response
@@ -296,9 +331,12 @@ class LlmClient:
         if response.is_error:
             raise LlmError(f"{self._model}: HTTP {response.status_code}: {response.text[:200]}")
         try:
-            return response.json()["choices"][0]["message"]["content"]
+            content = response.json()["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LlmError(f"{self._model}: unexpected response shape") from exc
+        if not isinstance(content, str):
+            raise LlmError(f"{self._model}: unexpected response shape")
+        return content
 
     async def _read_cache[T: BaseModel](self, key: str, response_model: type[T]) -> T | None:
         if self._cache is None:

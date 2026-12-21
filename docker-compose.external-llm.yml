@@ -1,0 +1,26 @@
+# Proveedor LLM externo compatible con OpenAI (Gemini AI Studio, Groq, OpenAI, etc.).
+# Desactiva Ollama/ollama-init y habilita salida a internet solo para curator y assistant,
+# manteniendo aislado el resto de la arquitectura (frontend sin ruta a mongo ni internet).
+#
+# Uso:
+#   docker compose -f docker-compose.yml -f docker-compose.external-llm.yml up --build
+services:
+  ollama:
+    profiles: [local-llm]
+
+  ollama-init:
+    profiles: [local-llm]
+
+  curator:
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:?Defini LLM_BASE_URL en .env para usar un proveedor externo}
+      LLM_API_KEY: ${LLM_API_KEY:?Defini LLM_API_KEY en .env para usar un proveedor externo}
+      LLM_MODEL: ${LLM_MODEL:?Defini LLM_MODEL en .env para usar un proveedor externo}
+    networks: [egress_net]
+
+  assistant:
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:?Defini LLM_BASE_URL en .env para usar un proveedor externo}
+      LLM_API_KEY: ${LLM_API_KEY:?Defini LLM_API_KEY en .env para usar un proveedor externo}
+      LLM_MODEL: ${LLM_MODEL:?Defini LLM_MODEL en .env para usar un proveedor externo}
+    networks: [egress_net]
